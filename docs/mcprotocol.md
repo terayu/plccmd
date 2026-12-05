@@ -25,6 +25,8 @@ err = c.WriteWords(ctx, mcprotocol.DeviceZR, 0, []uint16{1, 2, 3})
 err = c.WriteBits(ctx, mcprotocol.DeviceY, 0x20, []bool{true, false})
 dw, err := mcprotocol.ReadDWords(ctx, c, mcprotocol.DeviceD, 200, 2)          // D200〜D203
 err = mcprotocol.WriteDWords(ctx, c, mcprotocol.DeviceD, 200, []uint32{70000})
+f32, err := mcprotocol.ReadFloat32s(ctx, c, mcprotocol.DeviceD, 300, 2)       // D300〜D303
+f64, err := mcprotocol.ReadFloat64s(ctx, c, mcprotocol.DeviceD, 400, 1)       // D400〜D403
 ```
 
 ## `Client` インターフェース
@@ -57,6 +59,65 @@ func WriteDWords(ctx context.Context, c Client, dev DeviceCode, head uint32, val
 - 1 点は 2 ワードで、**下位ワードが先**です（`D200` が下位、`D201` が上位）。この並びは PLC 側の格納規約に依存するため、相手機器が異なる順序なら実機で確認してください。
 - 1 回の要求で読み書きするため、上位と下位は同じ要求の中で処理されます。
 - 符号付きで扱うときは `int32(v)` で変換します。
+
+## 実数（単精度・倍精度）
+
+```go
+func ReadFloat32s(ctx context.Context, c Client, dev DeviceCode, head uint32, points uint16) ([]float32, error)
+func WriteFloat32s(ctx context.Context, c Client, dev DeviceCode, head uint32, values []float32) error
+func ReadFloat64s(ctx context.Context, c Client, dev DeviceCode, head uint32, points uint16) ([]float64, error)
+func WriteFloat64s(ctx context.Context, c Client, dev DeviceCode, head uint32, values []float64) error
+```
+
+ダブルワードと同じくパッケージ関数で、IEEE 754 のビット列をワードに分けて読み書きします。
+
+- 単精度は 1 点 2 ワード、倍精度は 1 点 4 ワードで、どちらも**下位ワードが先**です（倍精度なら `D400` が bit0〜15、`D403` が bit48〜63）。
+- 1 回の要求で読み書きするため、1 点のワードがちぎれることはありません。
+- ビット列をそのまま変換するので、NaN・無限大・非正規化数・-0 も**変換や拒否をせずに**送受信します。PLC 側の実数命令はこれらを演算エラーにするため、書き込む値は呼び出し側で確認してください。
+
+実機（Q シリーズ、2026-12-05）で確かめた実数命令の挙動は次のとおりです（手順は [float-instruction-check.md](./float-instruction-check.md)）。単精度（`E+` / `EMOV`）と倍精度（`ED+` / `EDMOV`）で同じ結果でした。
+
+| 入力 | 加算 `E+` / `ED+` | 転送 `EMOV` / `EDMOV` |
+|---|---|---|
+| +0、正規化数、最大値 | 正常 | 正常 |
+| **-0** | 演算エラー 4140 | そのまま転送 |
+| 非正規化数 | 演算エラー 4140 | そのまま転送 |
+| ±∞、NaN | 演算エラー 4140 | そのまま転送 |
+| 結果が桁あふれ（最大値 + 最大値） | 演算エラー 4141 | — |
+| 正規化数どうしで、結果が非正規化数 | エラーなし、**+0 になる** | — |
+
+- エラーになった命令は結果を書き込みません。
+- 演算エラーの設定が初期値の「停止」だと、CPU が STOP します。
+- Go の計算では -0 が普通に生じます（例: `-1 * 0.0`）。そのまま書くと、加算命令でエラーになる点に注意してください。
+
+### 検査付きの書き込み
+
+```go
+func WriteFloat32sChecked(ctx context.Context, c Client, dev DeviceCode, head uint32, values []float32) error
+func WriteFloat64sChecked(ctx context.Context, c Client, dev DeviceCode, head uint32, values []float64) error
+```
+
+PLC の実数命令がエラーにする値を、書き込む前に取り除くための関数です。制御に使う値は、こちらで書くことを勧めます。
+
+- **-0 は +0 に直して**書きます。
+- **非正規化数・±∞・NaN** が 1 つでもあれば `*InvalidFloatError` を返し、**何も書きません**（通信もしません）。
+- 引数の `values` は書き換えません。
+- 点数の上限や PLC のエラーの返り方は、`WriteFloat32s` / `WriteFloat64s` と同じです。
+
+```go
+err := mcprotocol.WriteFloat64sChecked(ctx, c, mcprotocol.DeviceD, 400, vals)
+var ife *mcprotocol.InvalidFloatError
+if errors.As(err, &ife) {
+    log.Printf("vals[%d] = %v は書けない (%s)", ife.Index, ife.Value, ife.Kind) // Kind: "NaN" / "+Inf" / "-Inf" / "denormal"
+}
+```
+
+検査するのは書き込む値だけです。次の 2 つは、PLC 側で演算した**結果**で起きるので、この関数では防げません。
+
+- 最大値どうしの加算のような桁あふれ（演算エラー 4141）
+- 結果が非正規化数になり、+0 に丸められる場合
+
+読み出しの `ReadFloat32s` / `ReadFloat64s` は、ビット列をそのまま返します。転送命令（`EMOV` など）は -0・非正規化数・±∞・NaN もそのまま通すので、PLC 上にこれらの値があれば、そのまま読めます。
 
 ## `Config`
 
@@ -132,6 +193,8 @@ if errors.As(err, &ece) {
 | ワード単位 | 960 点（`MaxWordPoints`） |
 | ビット単位 | 3584 点（`MaxBitPoints`） |
 | ダブルワード | 480 点（`MaxWordPoints/2`） |
+| 単精度実数 | 480 点（`MaxWordPoints/2`） |
+| 倍精度実数 | 240 点（`MaxWordPoints/4`） |
 
 上限超過と 0 点は、通信する前にエラーになります。
 

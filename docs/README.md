@@ -11,6 +11,7 @@
 | [cli.md](./cli.md) | コマンド・フラグ・環境変数のリファレンス |
 | [timesync.md](./timesync.md) | 時刻同期のシーケンスと PLC 側ラダーの前提 |
 | [mcprotocol.md](./mcprotocol.md) | **ライブラリとしての使い方**、デバイス一覧、3E フレームのバイト構造 |
+| [float-instruction-check.md](./float-instruction-check.md) | 実数命令の挙動を実機で確かめるための検証用ラダー |
 | [known-issues.md](./known-issues.md) | 既知の問題・未使用コード |
 
 ## クイックスタート
